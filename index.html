@@ -1,0 +1,925 @@
+/**
+ * NIHONGO MANDIRI - SMK Negeri 7 Semarang
+ * Backend Google Apps Script (revisi 2: kuesioner awal berjenjang, wajib ganti password,
+ * tambah materi oleh guru, feedback guru, tampilan per jurusan, arsip semester, kecepatan).
+ *
+ * Tugas Akhir: Pengembangan Website Interaktif Google Sites Berjenjang Kemampuan untuk Meningkatkan
+ * Kemandirian Belajar Bahasa Jepang Siswa SMK Negeri 7 Semarang.
+ *
+ * Langkah: 1) isi SS_ID  2) jalankan setupDatabase() sekali  3) Deploy > Manage deployments > Edit > New version
+ * Catatan: fitur "Tambah Materi dari Dokumen" memakai DocumentApp, SlidesApp, dan DriveApp.
+ * Saat deploy ulang, setujui izin baru bila diminta (Review permissions).
+ */
+
+// ID spreadsheet = bagian di URL antara /d/ dan /edit.
+const SS_ID = '17NreM5IKTK8chFeOYE8onnrrfIor4926ZulHf2SGx94';
+const PASS = {1: 60, 2: 70, 3: 75};   // KKM bawaan per level (materi guru boleh mengubahnya)
+const TZ = 'Asia/Jakarta';
+const PW_MIN = 6;
+
+/**
+ * KRITERIA JENJANG KEMAMPUAN (dihitung otomatis oleh server, bukan diisi manual).
+ *
+ * 1) Skor kemandirian (0-100) = (jumlah jawaban - jumlah butir) / (3 x jumlah butir) x 100.
+ *    Skala 1-4 dipetakan ke 0-100, jadi semua jawaban "1" bernilai 0 dan semua "4" bernilai 100.
+ *    (Rumus lama jumlah / (butir x 4) membuat skor terendah 25, sehingga hampir semua siswa terbaca menengah/lanjut.)
+ * 2) Skor tes awal (0-100) = jumlah jawaban benar x 10 (10 soal, tiap soal 10 poin, semua bobot sama).
+ *    Jawaban "Belum tahu" dan salah sama-sama bernilai 0.
+ * 3) Kemampuan = skor tes awal, lalu bergeser ke rata-rata skor terbaik Level 2 dan 3 (kuis objektif)
+ *    seiring siswa mengerjakan latihan. Level 1 (flashcard, dinilai diri sendiri) tidak dihitung.
+ *    Pergeseran penuh setelah 'penuhSetelah' hasil level objektif.
+ * 4) Indeks = bobotBelajar x Kemampuan + bobotKemandirian x skor kemandirian terbaru (akhir bila ada, jika belum awal).
+ * 5) Jenjang: rendah bila indeks < sedang; sedang bila indeks >= sedang dan < tinggi; tinggi bila indeks >= tinggi.
+ */
+const JENJANG = {bobotBelajar: 0.6, bobotKemandirian: 0.4, sedang: 50, tinggi: 75, penuhSetelah: 4};
+const KEM_N = 12;                         // jumlah butir kuesioner kemandirian
+const TES_BOBOT = {m: 1, s: 1, k: 1};     // bobot butir tes awal (sama rata: tiap soal 10 poin dari 10 soal)
+const TES_JML = {m: 4, s: 3, k: 3};       // jumlah butir tes awal per tingkat (total 10)
+
+/**
+ * MATERI SLIDE (dibaca siswa sebelum latihan). Hanya Bab 1-3 yang dipertahankan.
+ * Bab baru dibuat guru lewat menu Materi di dasbor guru (tidak perlu mengubah kode ini).
+ */
+const MATERI = {1: '1Umz1zDjq9Y_Q6IjZPZ30BuzynO45fzac', 2: '1ApbwcSvIGeXMQE1xvlwbchFpola228RR', 3: '1VTGtrnIC4Ug0pqGyM4T3fDWaURhErimB'};
+const WAJIB_BACA = true;
+const BAB_STATIS = [1, 2, 3];
+
+const HEAD = {
+  SISWA: ['Nama', 'NIS', 'Password', 'Kelas', 'Jenjang', 'Terdaftar', 'Jurusan', 'PwGanti'],
+  GURU: ['Nama', 'Username', 'Password'],
+  PROGRESS: ['NIS', 'Bab', 'Level', 'SkorTerbaik', 'Percobaan', 'Lulus', 'Terakhir'],
+  LOG_BELAJAR: ['Waktu', 'NIS', 'Bab', 'Level', 'Skor', 'DurasiDetik'],
+  LOG_REFLEKSI: ['Waktu', 'NIS', 'Bab', 'Level', 'Target', 'Refleksi', 'Keyakinan'],
+  KEMANDIRIAN: ['Waktu', 'NIS', 'Tipe', 'Skor', 'Jawaban'],
+  LOG_BANTUAN: ['Waktu', 'NIS', 'Bab', 'Level', 'JumlahTeks'],
+  MATERI: ['NIS', 'Bab', 'Terjauh', 'Total', 'Selesai', 'DurasiDetik', 'Terakhir'],
+  MATERI_GURU: ['Id', 'Judul', 'Subjudul', 'Status', 'Dibuat', 'Diubah', 'Data'],
+  FEEDBACK: ['Waktu', 'NIS', 'Guru', 'Bab', 'Level', 'Pesan', 'Dibaca', 'Semester', 'RefWaktu'],
+  CONFIG: ['Kunci', 'Nilai'],
+  ARSIP: ['Semester', 'Diarsipkan', 'NIS', 'Nama', 'Kelas', 'Jurusan', 'Jenjang', 'Indeks', 'Lulus', 'TotalLevel', 'RataSkor', 'KemandirianAwal', 'KemandirianAkhir', 'TesAwal', 'Ulang', 'Bantuan', 'Materi', 'Detail']
+};
+['PROGRESS', 'KEMANDIRIAN', 'MATERI', 'LOG_BELAJAR', 'LOG_REFLEKSI', 'LOG_BANTUAN'].forEach(n => { HEAD['ARSIP_' + n] = ['Semester'].concat(HEAD[n]); });
+// kolom NIS (nomor kolom, mulai 1) yang dipaksa berformat teks
+const NISCOL = {SISWA: 2, GURU: 2, PROGRESS: 1, LOG_BELAJAR: 2, LOG_REFLEKSI: 2, KEMANDIRIAN: 2, LOG_BANTUAN: 2, MATERI: 1, FEEDBACK: 2, ARSIP: 3,
+  ARSIP_PROGRESS: 2, ARSIP_KEMANDIRIAN: 3, ARSIP_MATERI: 2, ARSIP_LOG_BELAJAR: 3, ARSIP_LOG_REFLEKSI: 3, ARSIP_LOG_BANTUAN: 3};
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('Nihongo Mandiri - SMKN 7 Semarang')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL); // agar bisa disematkan (Embed) di Google Sites
+}
+
+/** Jalankan DULU untuk memastikan SS_ID benar. Lihat hasilnya di Execution log. */
+function cekKoneksi() {
+  const ss = SpreadsheetApp.openById(SS_ID);
+  Logger.log('Terhubung ke spreadsheet: ' + ss.getName());
+  Logger.log('Sheet yang ada: ' + ss.getSheets().map(x => x.getName()).join(', '));
+}
+
+/** Jalankan SEKALI dari editor (aman diulang). Sheet lama tidak diubah; sheet dan kolom baru ditambahkan. */
+function setupDatabase() {
+  ['SISWA', 'GURU', 'PROGRESS', 'LOG_BELAJAR', 'LOG_REFLEKSI', 'KEMANDIRIAN', 'LOG_BANTUAN', 'MATERI', 'MATERI_GURU', 'FEEDBACK', 'CONFIG', 'ARSIP'].forEach(n => {
+    const s = sheetAda_(n);
+    if (NISCOL[n]) s.getRange(1, NISCOL[n], s.getMaxRows(), 1).setNumberFormat('@'); // NIS selalu teks
+  });
+  CacheService.getScriptCache().remove('cols_ok');
+  ensureSiswaCols_();
+  if (sh_('GURU').getLastRow() < 2) sh_('GURU').appendRow(['Guru Pengampu', 'guru', 'guru123']);
+  cfg_();
+  Logger.log('Database siap. Login guru: guru / guru123 (segera ganti).');
+}
+
+/* ---------- Helper ---------- */
+let SS_MEMO = null;
+const SH_MEMO = {};
+function ss_() {
+  if (SS_MEMO) return SS_MEMO;
+  try { if (SS_ID) { SS_MEMO = SpreadsheetApp.openById(SS_ID); return SS_MEMO; } } catch (e) {}
+  const a = SpreadsheetApp.getActiveSpreadsheet();
+  if (!a) throw new Error('Spreadsheet tidak ditemukan. Periksa SS_ID di Code.gs.');
+  SS_MEMO = a;
+  return a;
+}
+function sh_(n) {
+  if (SH_MEMO[n]) return SH_MEMO[n];
+  const s = ss_().getSheetByName(n);
+  if (!s) throw new Error('Sheet "' + n + '" belum ada. Jalankan setupDatabase().');
+  SH_MEMO[n] = s;
+  return s;
+}
+/** Sheet boleh belum ada: bila belum ada akan dibuat otomatis dengan header standar. */
+function sheetAda_(n) {
+  if (SH_MEMO[n]) return SH_MEMO[n];
+  let s = ss_().getSheetByName(n);
+  if (!s) {
+    s = ss_().insertSheet(n);
+    s.appendRow(HEAD[n]);
+    s.getRange(1, 1, 1, HEAD[n].length).setFontWeight('bold').setBackground('#fde2e4');
+    s.setFrozenRows(1);
+    if (NISCOL[n]) s.getRange(1, NISCOL[n], s.getMaxRows(), 1).setNumberFormat('@');
+  }
+  SH_MEMO[n] = s;
+  return s;
+}
+function tb_(n) {
+  const s = sh_(n), v = s.getDataRange().getValues(), h = v[0].map(x => String(x).trim().toLowerCase());
+  return {s: s, v: v, h: h, i: k => { const j = h.indexOf(k); if (j < 0) throw new Error('Kolom "' + k + '" tidak ada di sheet ' + n); return j; }};
+}
+function find_(mode, id) {
+  const t = tb_(mode === 'guru' ? 'GURU' : 'SISWA'), c = t.i(mode === 'guru' ? 'username' : 'nis'), key = String(id).trim().toLowerCase();
+  for (let r = 1; r < t.v.length; r++) {
+    if (String(t.v[r][c]).trim().toLowerCase() === key) {
+      return {t: t, r: r, row: r + 1, get: k => t.v[r][t.i(k)], opt: k => { const j = t.h.indexOf(k); return j < 0 ? '' : t.v[r][j]; }};
+    }
+  }
+  return null;
+}
+/** Jurusan diambil dari kolom Jurusan; bila kosong diturunkan dari Kelas (mis. "XII SIJA 2" menjadi "SIJA"). */
+function jurusanDari_(kelas, jur) {
+  const j = String(jur || '').trim();
+  if (j) return j.toUpperCase();
+  let k = String(kelas || '').trim().toUpperCase();
+  k = k.replace(/^(XII|XI|X|12|11|10)[\s\-_.]*/, '').replace(/[\s\-_.]*\d+\s*$/, '').replace(/[\s\-_.]+[A-C]$/, '').trim();
+  return k || 'BELUM DIATUR';
+}
+function user_(mode, f) {
+  return mode === 'guru'
+    ? {nis: String(f.get('username')), nama: f.get('nama'), kelas: '', jurusan: '', jenjang: '', role: 'guru'}
+    : {nis: String(f.get('nis')).trim(), nama: f.get('nama'), kelas: f.get('kelas'), jurusan: jurusanDari_(f.get('kelas'), f.opt('jurusan')), jenjang: f.get('jenjang'), role: 'siswa'};
+}
+/** Token dan data akun dipegang di cache sehingga setiap panggilan tidak perlu membaca sheet SISWA lagi. */
+function auth_(token, wajibGuru, lewatPw) {
+  const raw = CacheService.getScriptCache().get('tk_' + token);
+  if (!raw) throw new Error('Sesi habis, silakan login lagi.');
+  const d = JSON.parse(raw);
+  if (!d.u) throw new Error('Sesi habis, silakan login lagi.');
+  if (wajibGuru && d.m !== 'guru') throw new Error('Khusus guru.');
+  if (d.m === 'siswa' && !d.pw && !lewatPw) throw new Error('PW_WAJIB');
+  const u = Object.assign({}, d.u); u.role = d.m; u.pwOk = !!d.pw; u.sr = d.sr || 0;
+  return u;
+}
+const fmt_ = (d, p) => { try { return Utilities.formatDate(new Date(d), TZ, p || 'dd/MM/yy HH:mm'); } catch (e) { return '-'; } };
+const ok_ = v => v === true || v === 'TRUE';
+const jsonSafe_ = (s, d) => { try { return JSON.parse(s); } catch (e) { return d; } };
+const cutS_ = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, n);
+function cacheGet_(k) { const r = CacheService.getScriptCache().get(k); return r ? jsonSafe_(r, null) : null; }
+function cachePut_(k, o, ttl) { try { const s = JSON.stringify(o); if (s.length < 90000) CacheService.getScriptCache().put(k, s, ttl || 600); } catch (e) {} }
+
+/** Menambah kolom Jurusan dan PwGanti pada sheet SISWA bila belum ada (aman diulang). */
+function ensureSiswaCols_() {
+  const c = CacheService.getScriptCache();
+  if (c.get('cols_ok')) return;
+  const s = sh_('SISWA'), h = s.getRange(1, 1, 1, s.getLastColumn()).getValues()[0].map(x => String(x).trim().toLowerCase());
+  ['Jurusan', 'PwGanti'].forEach(n => {
+    if (h.indexOf(n.toLowerCase()) < 0) {
+      const col = s.getLastColumn() + 1;
+      s.getRange(1, col).setValue(n).setFontWeight('bold').setBackground('#fde2e4');
+      h.push(n.toLowerCase());
+      // Kolom PwGanti baru dibiarkan kosong: semua siswa wajib mengganti password pada login berikutnya.
+    }
+  });
+  const kj = h.indexOf('jenjang');
+  if (kj > -1 && s.getLastRow() > 1) { try { s.getRange(2, kj + 1, s.getMaxRows() - 1, 1).clearDataValidations(); } catch (e) {} }
+  c.remove('hdr_SISWA');
+  c.put('cols_ok', '1', 3600);
+}
+function siswaCol_(nama) {
+  let h = cacheGet_('hdr_SISWA');
+  if (!h) {
+    const s = sh_('SISWA');
+    h = s.getRange(1, 1, 1, s.getLastColumn()).getValues()[0].map(x => String(x).trim().toLowerCase());
+    cachePut_('hdr_SISWA', h, 3600);
+  }
+  const j = h.indexOf(nama);
+  return j < 0 ? 0 : j + 1;
+}
+/** Mencari nomor baris siswa lewat TextFinder (cepat, tanpa membaca seluruh sheet). */
+function barisNis_(sheet, kolom, nis) {
+  const s = typeof sheet === 'string' ? sheetAda_(sheet) : sheet, last = s.getLastRow();
+  if (last < 2) return 0;
+  const f = s.getRange(2, kolom, last - 1, 1).createTextFinder(String(nis)).matchEntireCell(true).findNext();
+  return f ? f.getRow() : 0;
+}
+function cntNis_(sheet, nis) {
+  const s = ss_().getSheetByName(sheet);
+  if (!s || s.getLastRow() < 2) return 0;
+  return s.getRange(2, 2, s.getLastRow() - 1, 1).createTextFinder(String(nis)).matchEntireCell(true).findAll().length;
+}
+
+/* ---------- Konfigurasi dan semester ---------- */
+function semesterDefault_() {
+  const d = new Date(), y = Number(Utilities.formatDate(d, TZ, 'yyyy')), m = Number(Utilities.formatDate(d, TZ, 'M'));
+  return m >= 7 ? y + '/' + (y + 1) + ' Ganjil' : (y - 1) + '/' + y + ' Genap';
+}
+function semesterBerikut_(lbl) {
+  const m = String(lbl).match(/^(\d{4})\/(\d{4})\s+(Ganjil|Genap)$/i);
+  if (!m) return semesterDefault_();
+  return /ganjil/i.test(m[3]) ? m[1] + '/' + m[2] + ' Genap' : m[2] + '/' + (Number(m[2]) + 1) + ' Ganjil';
+}
+function cfg_() {
+  const c = cacheGet_('cfg');
+  if (c) return c;
+  const s = sheetAda_('CONFIG'), v = s.getLastRow() > 1 ? s.getRange(2, 1, s.getLastRow() - 1, 2).getValues() : [], o = {semester: '', mulai: ''};
+  v.forEach(r => { o[String(r[0])] = String(r[1]); });
+  if (!o.semester) { o.semester = semesterDefault_(); setCfg_('semester', o.semester); }
+  cachePut_('cfg', o, 600);
+  return o;
+}
+function setCfg_(k, val) {
+  const s = sheetAda_('CONFIG'), v = s.getLastRow() > 1 ? s.getRange(2, 1, s.getLastRow() - 1, 1).getValues() : [];
+  for (let i = 0; i < v.length; i++) if (String(v[i][0]) === k) { s.getRange(i + 2, 2).setValue(val); CacheService.getScriptCache().remove('cfg'); return; }
+  s.appendRow([k, val]);
+  CacheService.getScriptCache().remove('cfg');
+}
+function cfgPublik_() {
+  return {bb: JENJANG.bobotBelajar, bk: JENJANG.bobotKemandirian, sedang: JENJANG.sedang, tinggi: JENJANG.tinggi, pwMin: PW_MIN, penuh: JENJANG.penuhSetelah};
+}
+
+/* ---------- Login ---------- */
+function login(mode, id, pw) {
+  mode = mode === 'guru' ? 'guru' : 'siswa';
+  if (mode === 'siswa') ensureSiswaCols_();
+  const f = find_(mode, id);
+  if (!f || String(f.get('password')) !== String(pw)) throw new Error(mode === 'guru' ? 'Username atau password guru salah.' : 'NIS atau password salah.');
+  if (mode === 'siswa') {
+    const j = f.t.h.indexOf('terdaftar');
+    if (j > -1 && !f.t.v[f.r][j]) f.t.s.getRange(f.row, j + 1).setValue(new Date());
+  }
+  const u = user_(mode, f), token = Utilities.getUuid();
+  // Siswa wajib ganti password bila PwGanti belum TRUE ATAU password masih sama dengan NIS.
+  const pwOk = mode === 'guru' ? true : (ok_(f.opt('pwganti')) && String(f.get('password')).trim() !== String(f.get('nis')).trim());
+  CacheService.getScriptCache().put('tk_' + token, JSON.stringify({m: mode, id: u.nis, u: u, pw: pwOk, sr: f.row}), 21600);
+  u.role = mode;
+  let data;
+  if (mode === 'guru') data = {user: u, semester: cfg_().semester, cfg: cfgPublik_(), peringatanPw: String(f.get('password')) === 'guru123'};
+  else if (!pwOk) data = {user: u, wajibGantiPw: true, cfg: cfgPublik_()};
+  else { const me = Object.assign({}, u, {pwOk: true, sr: f.row}); data = payload_(me, state_(me)); }
+  return {token: token, user: u, data: data};
+}
+
+function gantiPassword(token, lama, baru) {
+  const me = auth_(token, false, true), f = find_(me.role, me.nis);
+  if (!f) throw new Error('Akun tidak ditemukan.');
+  if (String(f.get('password')) !== String(lama)) throw new Error('Password lama salah.');
+  baru = String(baru == null ? '' : baru);
+  if (baru.length < PW_MIN) throw new Error('Password baru minimal ' + PW_MIN + ' karakter.');
+  if (baru === String(lama)) throw new Error('Password baru harus berbeda dari password lama.');
+  if (me.role === 'siswa' && baru.trim() === String(me.nis).trim()) throw new Error('Password baru tidak boleh sama dengan NIS.');
+  if (me.role === 'guru' && baru === 'guru123') throw new Error('Pilih password selain bawaan.');
+  f.t.s.getRange(f.row, f.t.i('password') + 1).setValue(baru);
+  if (me.role === 'siswa') {
+    const j = f.t.h.indexOf('pwganti');
+    if (j > -1) f.t.s.getRange(f.row, j + 1).setValue(true);
+    const c = CacheService.getScriptCache(), raw = c.get('tk_' + token);
+    if (raw) { const d = jsonSafe_(raw, null); if (d) { d.pw = true; c.put('tk_' + token, JSON.stringify(d), 21600); } }
+  }
+  return true;
+}
+
+/* ---------- Perhitungan jenjang (tepat dan terdokumentasi) ---------- */
+/** Skala 1-4 menjadi 0-100. */
+function kemSkor_(arr) {
+  const n = arr.length;
+  if (!n) return null;
+  return Math.round((arr.reduce((a, b) => a + Number(b), 0) - n) / (3 * n) * 100);
+}
+/** tes = [{t:'m'|'s'|'k', r: 1 benar | 0 salah | -1 belum tahu}] */
+function tesSkor_(tes) {
+  let poin = 0, maks = 0;
+  tes.forEach(x => { const w = TES_BOBOT[x.t] || 0; maks += w; if (x.r === 1) poin += w; });
+  return maks ? Math.round(poin / maks * 100) : null;
+}
+/** Skor kemandirian satu baris sheet KEMANDIRIAN, dihitung ulang dari jawaban mentah (data lama 6 butir tetap terbaca). */
+function kemDariBaris_(r) {
+  const j = jsonSafe_(r[4], null);
+  const arr = Array.isArray(j) ? j : (j && Array.isArray(j.kem) ? j.kem : null);
+  if (arr && arr.length && arr.every(x => Number(x) >= 1 && Number(x) <= 4)) return kemSkor_(arr);
+  const s = Number(r[3]);
+  return isNaN(s) ? null : s;
+}
+function terakhir_(kem, tipe) {
+  const x = kem.filter(y => y[2] === tipe);
+  if (!x.length) return null;
+  const r = x[x.length - 1];
+  return tipe === 'tes' ? (isNaN(Number(r[3])) ? null : Number(r[3])) : kemDariBaris_(r);
+}
+/**
+ * prog = baris PROGRESS siswa (hanya bab aktif), kem = baris KEMANDIRIAN siswa.
+ * Mengembalikan {indeks, jenjang, kemampuan, tes, kem, nObj}; jenjang null bila data belum cukup.
+ */
+function hitungJenjang_(prog, kem) {
+  const obj = prog.filter(r => Number(r[2]) >= 2), nObj = obj.length;
+  const avgObj = nObj ? obj.reduce((a, r) => a + Number(r[3]), 0) / nObj : null;
+  const tes = terakhir_(kem, 'tes'), pre = terakhir_(kem, 'pre'), post = terakhir_(kem, 'post');
+  const M = post !== null ? post : pre;
+  let kemampuan = null;
+  if (tes !== null && avgObj !== null) { const a = Math.min(1, nObj / JENJANG.penuhSetelah); kemampuan = (1 - a) * tes + a * avgObj; }
+  else if (tes !== null) kemampuan = tes;
+  else if (avgObj !== null) kemampuan = avgObj;
+  let idx = null;
+  if (kemampuan !== null && M !== null) idx = JENJANG.bobotBelajar * kemampuan + JENJANG.bobotKemandirian * M;
+  else if (kemampuan !== null) idx = kemampuan;
+  if (idx === null) return {indeks: null, jenjang: null, kemampuan: null, tes: tes, kem: M, nObj: nObj};
+  idx = Math.round(idx);
+  return {indeks: idx, jenjang: idx >= JENJANG.tinggi ? 'tinggi' : idx >= JENJANG.sedang ? 'sedang' : 'rendah',
+    kemampuan: Math.round(kemampuan), tes: tes, kem: M, nObj: nObj};
+}
+function simpanJenjang_(nis, jenjang) {
+  try {
+    const kol = siswaCol_('jenjang'), baris = barisNis_('SISWA', siswaCol_('nis') || 2, nis);
+    if (kol && baris) sh_('SISWA').getRange(baris, kol).setValue(jenjang || '');
+  } catch (e) {}
+}
+
+/* ---------- Materi buatan guru ---------- */
+function babBaruSemua_() {
+  const s = sheetAda_('MATERI_GURU');
+  if (s.getLastRow() < 2) return [];
+  return s.getRange(2, 1, s.getLastRow() - 1, HEAD.MATERI_GURU.length).getValues().filter(r => r[0] !== '').map(r => ({
+    id: Number(r[0]), judul: String(r[1]), sub: String(r[2]), status: String(r[3]), dibuat: r[4], diubah: r[5], data: jsonSafe_(r[6], {})}));
+}
+/** Bab buatan guru yang berstatus aktif, lengkap dengan kosakata dan soal (dikirim ke siswa). */
+function babBaruAktif_() {
+  const c = cacheGet_('babx');
+  if (c) return c;
+  const o = babBaruSemua_().filter(b => b.status === 'aktif').map(b => ({id: b.id, judul: b.judul, sub: b.sub, tj: b.data.tj || '', v: b.data.v || [], p: b.data.p || [], pd: b.data.pd || [],
+    cat: b.data.cat || [], n2: b.data.n2 || 0, n3: b.data.n3 || 0, kkm: b.data.kkm || [PASS[1], PASS[2], PASS[3]]}));
+  cachePut_('babx', o, 600);
+  return o;
+}
+const idAktif_ = () => BAB_STATIS.concat(babBaruAktif_().map(b => b.id));
+const passUntuk_ = (bab, level) => {
+  if (PASS[level] && BAB_STATIS.indexOf(Number(bab)) > -1) return PASS[level];
+  const b = babBaruAktif_().filter(x => x.id === Number(bab))[0];
+  return b && b.kkm && b.kkm[level - 1] ? Number(b.kkm[level - 1]) : PASS[level];
+};
+
+/* ---------- Data siswa ----------
+ * KECEPATAN: kondisi belajar tiap siswa disimpan di cache (kunci ss_...). Sheet dibaca penuh hanya sekali
+ * (login pertama atau setelah cache habis); selanjutnya setiap aksi cukup menulis baris yang berubah. */
+function tailRows_(name, n) {
+  const s = ss_().getSheetByName(name), last = s ? s.getLastRow() : 0;
+  if (last < 2) return [];
+  const start = Math.max(2, last - n + 1);
+  return s.getRange(start, 1, last - start + 1, s.getLastColumn()).getValues();
+}
+function bacaBaris_(nama, kolom) {
+  const s = ss_().getSheetByName(nama), n = s ? s.getLastRow() : 0;
+  return n < 2 ? [] : s.getRange(2, 1, n - 1, kolom).getValues();
+}
+function rowsOf_(sheet, nis) {
+  const s = ss_().getSheetByName(sheet);
+  if (!s || s.getLastRow() < 2) return [];
+  const k = sheet === 'PROGRESS' || sheet === 'MATERI' ? 0 : 1;
+  return s.getRange(2, 1, s.getLastRow() - 1, s.getLastColumn()).getValues().filter(r => String(r[k]) === String(nis));
+}
+function matSheet_() { return sheetAda_('MATERI'); }
+function matAda_() { return Object.keys(MATERI).filter(k => MATERI[k]).map(Number); }
+
+const epoch_ = () => { const c = cfg_(); return c.mulai ? String(new Date(c.mulai).getTime()) : '0'; };
+const stKey_ = nis => 'ss_' + epoch_() + '_' + nis;
+const fbKey_ = nis => 'fb_' + epoch_() + '_' + nis;
+const stGet_ = nis => cacheGet_(stKey_(nis));
+const stPut_ = st => cachePut_(stKey_(st.nis), st, 21600);
+
+function muatState_(me) {
+  const nis = String(me.nis), prog = [], mat = [], kem = [];
+  bacaBaris_('PROGRESS', 7).forEach((r, i) => { if (String(r[0]) === nis) prog.push({r: i + 2, bab: Number(r[1]), level: Number(r[2]), skor: Number(r[3]), coba: Number(r[4]), lulus: ok_(r[5]), t: new Date(r[6]).getTime() || 0}); });
+  bacaBaris_('MATERI', 7).forEach((r, i) => { if (String(r[0]) === nis) mat.push({r: i + 2, bab: Number(r[1]), terjauh: Number(r[2]), total: Number(r[3]), selesai: ok_(r[4]), detik: Number(r[5]) || 0}); });
+  bacaBaris_('KEMANDIRIAN', 5).forEach(r => { if (String(r[1]) === nis) kem.push([new Date(r[0]).getTime(), String(r[2]), r[3], String(r[4])]); });
+  const riw = tailRows_('LOG_BELAJAR', 400).filter(r => String(r[1]) === nis).slice(-15).reverse().map(r => [new Date(r[0]).getTime(), Number(r[2]), Number(r[3]), Number(r[4])]);
+  const st = {nis: nis, jn: null, prog: prog, mat: mat, kem: kem, ref: cntNis_('LOG_REFLEKSI', nis), ban: cntNis_('LOG_BANTUAN', nis), riw: riw};
+  st.jn = hitungJenjang_(prog.map(p => [nis, p.bab, p.level, p.skor, p.coba, p.lulus, p.t]), kem.map(k => [k[0], nis, k[1], k[2], k[3]])).jenjang;
+  return st;
+}
+function state_(me) {
+  let st = stGet_(me.nis);
+  if (!st) { st = muatState_(me); stPut_(st); }
+  return st;
+}
+function tulisJenjang_(me, jenjang) {
+  try {
+    const s = sh_('SISWA'), kn = siswaCol_('nis') || 2, kj = siswaCol_('jenjang');
+    if (!kj) return;
+    let row = Number(me.sr) || 0;
+    if (!row || String(s.getRange(row, kn).getValue()).trim() !== String(me.nis)) row = barisNis_(s, kn, me.nis);
+    if (row) {
+      const rg = s.getRange(row, kj);
+      rg.clearDataValidations(); // sheet lama membatasi isi kolom Jenjang (dasar/menengah/lanjut)
+      rg.setValue(jenjang || '');
+    }
+  } catch (e) {}
+}
+function feedbackSiswa_(nis, semester) {
+  const s = ss_().getSheetByName('FEEDBACK');
+  if (!s || s.getLastRow() < 2) return [];
+  return s.getRange(2, 1, s.getLastRow() - 1, HEAD.FEEDBACK.length).getValues()
+    .filter(r => String(r[1]) === String(nis) && (!r[7] || String(r[7]) === semester))
+    .map(r => ({id: new Date(r[0]).getTime(), waktu: fmt_(r[0]), guru: String(r[2]), bab: Number(r[3]) || 0, level: Number(r[4]) || 0, pesan: String(r[5]), baru: !ok_(r[6])}))
+    .reverse().slice(0, 30);
+}
+function feedbackCache_(nis, semester) {
+  const k = fbKey_(nis);
+  let f = cacheGet_(k);
+  if (!f) { f = feedbackSiswa_(nis, semester); cachePut_(k, f, 21600); }
+  return f;
+}
+
+/** Mengubah kondisi di cache menjadi data beranda. ringan = true: tanpa daftar bab guru (klien sudah memilikinya). */
+function payload_(me, st, ringan) {
+  const idset = {}; idAktif_().forEach(i => { idset[i] = 1; });
+  const prog = st.prog.filter(p => idset[p.bab]), nis = String(me.nis);
+  const jj = hitungJenjang_(prog.map(p => [nis, p.bab, p.level, p.skor, p.coba, p.lulus, p.t]), st.kem.map(k => [k[0], nis, k[1], k[2], k[3]]));
+  const c = cfg_(), kemOut = [];
+  const kr = st.kem.map(k => [k[0], nis, k[1], k[2], k[3]]);
+  ['pre', 'post'].forEach(tp => { const v = terakhir_(kr, tp); if (v !== null) kemOut.push({tipe: tp, skor: v}); });
+  const out = {
+    user: Object.assign({}, me, {jenjang: jj.jenjang || ''}), jenjang: jj.jenjang, indeks: jj.indeks, kemampuan: jj.kemampuan, tes: jj.tes, awalLengkap: jj.tes !== null,
+    cfg: cfgPublik_(), semester: c.semester,
+    progress: prog.map(p => ({bab: p.bab, level: p.level, skor: p.skor, coba: p.coba, lulus: p.lulus})),
+    materi: st.mat.filter(m => idset[m.bab]).map(m => ({bab: m.bab, terjauh: m.terjauh, total: m.total, selesai: m.selesai})),
+    materiAda: matAda_(), wajibBaca: WAJIB_BACA,
+    refleksi: st.ref, bantuan: st.ban, kemandirian: kemOut,
+    riwayat: st.riw.slice(0, 15).map(r => ({waktu: fmt_(r[0], 'dd/MM HH:mm'), bab: r[1], level: r[2], skor: r[3]})),
+    feedback: feedbackCache_(nis, c.semester)
+  };
+  if (!ringan) out.babBaru = babBaruAktif_();
+  return out;
+}
+
+/** Mengirim data slide + audio satu bab (JSON dari Drive). Hanya untuk pengguna yang sudah login. */
+function getMateri(token, bab) {
+  auth_(token);
+  const id = MATERI[Number(bab)];
+  if (!id) throw new Error('Materi bab ini belum tersedia.');
+  try { return DriveApp.getFileById(id).getBlob().getDataAsString('UTF-8'); }
+  catch (e) { throw new Error('File materi tidak dapat dibuka. Periksa ID file Drive di Code.gs.'); }
+}
+
+/** Menyimpan progres membaca: halaman terjauh yang dilihat, total halaman, status selesai, dan durasi. */
+function simpanMateri(token, bab, terjauh, total, detik) {
+  const me = auth_(token);
+  bab = Number(bab); terjauh = Math.max(0, Number(terjauh) || 0); total = Math.max(0, Number(total) || 0);
+  detik = Math.max(0, Math.min(7200, Number(detik) || 0));
+  let st = state_(me);
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const s = matSheet_(), now = new Date();
+    let m = st.mat.filter(x => x.bab === bab)[0];
+    if (m) {
+      const cek = s.getRange(m.r, 1, 1, 2).getValues()[0];
+      if (String(cek[0]) !== me.nis || Number(cek[1]) !== bab) { st = muatState_(me); m = st.mat.filter(x => x.bab === bab)[0]; }
+    }
+    let sel;
+    if (m) {
+      m.terjauh = Math.max(m.terjauh, terjauh); m.total = total; m.selesai = m.selesai || (total > 0 && m.terjauh >= total); m.detik += detik; sel = m.selesai;
+      s.getRange(m.r, 3, 1, 5).setValues([[m.terjauh, total, m.selesai, m.detik, now]]);
+    } else {
+      sel = total > 0 && terjauh >= total;
+      const r = s.getLastRow() + 1;
+      s.getRange(r, 1, 1, 7).setValues([[me.nis, bab, terjauh, total, sel, detik, now]]);
+      st.mat.push({r: r, bab: bab, terjauh: terjauh, total: total, selesai: sel, detik: detik});
+    }
+    stPut_(st);
+    return {selesai: sel};
+  } finally { lock.releaseLock(); }
+}
+
+function getMyData(token) {
+  const me = auth_(token, false, true);
+  if (me.role === 'guru') {
+    const f = find_('guru', me.nis);
+    return {user: me, semester: cfg_().semester, cfg: cfgPublik_(), peringatanPw: !!f && String(f.get('password')) === 'guru123'};
+  }
+  if (!me.pwOk) return {user: me, wajibGantiPw: true, cfg: cfgPublik_()};
+  return payload_(me, state_(me));
+}
+
+function submitAttempt(token, bab, level, skor, durasi) {
+  const me = auth_(token);
+  bab = Number(bab); level = Number(level);
+  if ([1, 2, 3].indexOf(level) < 0) throw new Error('Level tidak valid.');
+  if (idAktif_().indexOf(bab) < 0) throw new Error('Bab ini belum tersedia.');
+  skor = Math.max(0, Math.min(100, Math.round(Number(skor) || 0)));
+  const kkm = passUntuk_(bab, level), lulusNow = skor >= kkm;
+  let st = state_(me), hasil, logWaktu;
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const now = new Date(), s = sh_('PROGRESS');
+    logWaktu = now; // log dicatat di luar kunci agar antrean 40 siswa lebih cepat
+    let p = st.prog.filter(x => x.bab === bab && x.level === level)[0];
+    if (p) {
+      const cek = s.getRange(p.r, 1, 1, 3).getValues()[0];
+      if (String(cek[0]) !== me.nis || Number(cek[1]) !== bab || Number(cek[2]) !== level) { st = muatState_(me); p = st.prog.filter(x => x.bab === bab && x.level === level)[0]; }
+    }
+    if (p) {
+      p.skor = Math.max(p.skor, skor); p.coba += 1; p.lulus = p.lulus || lulusNow; p.t = now.getTime();
+      s.getRange(p.r, 4, 1, 4).setValues([[p.skor, p.coba, p.lulus, now]]);
+    } else {
+      const r = s.getLastRow() + 1;
+      s.getRange(r, 1, 1, 7).setValues([[me.nis, bab, level, skor, 1, lulusNow, now]]);
+      p = {r: r, bab: bab, level: level, skor: skor, coba: 1, lulus: lulusNow, t: now.getTime()};
+      st.prog.push(p);
+    }
+    hasil = {lulus: lulusNow, terbaik: p.skor, kkm: kkm};
+    st.riw.unshift([now.getTime(), bab, level, skor]); st.riw = st.riw.slice(0, 15);
+  } finally { lock.releaseLock(); }
+  sh_('LOG_BELAJAR').appendRow([logWaktu, me.nis, bab, level, skor, Number(durasi) || 0]);
+  const d = payload_(me, st, true), berubah = d.jenjang && d.jenjang !== st.jn;
+  if (berubah) st.jn = d.jenjang;
+  stPut_(st);
+  if (berubah) tulisJenjang_(me, d.jenjang);
+  hasil.data = d;
+  return hasil;
+}
+
+/**
+ * Bantuan Terjemahan: Jepang -> Indonesia memakai LanguageApp. Hanya dipakai pada soal latihan.
+ * Hasil di-cache 6 jam. Setiap pemakaian dicatat di LOG_BANTUAN sebagai indikator perilaku mencari bantuan.
+ */
+function terjemahkan(token, bab, level, teks) {
+  const me = auth_(token);
+  const list = (Array.isArray(teks) ? teks : []).slice(0, 8).map(t => String(t).slice(0, 200));
+  const cache = CacheService.getScriptCache(), out = [];
+  list.forEach(t => {
+    const key = 'tr_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, t, Utilities.Charset.UTF_8));
+    let r = cache.get(key);
+    if (!r) {
+      try { r = LanguageApp.translate(t, 'ja', 'id'); cache.put(key, r, 21600); } catch (e) { r = ''; }
+    }
+    out.push(r);
+  });
+  logBantuan_(me.nis, bab, level, list.length);
+  const st = stGet_(me.nis);
+  if (st) { st.ban++; stPut_(st); }
+  return out;
+}
+function logBantuan_(nis, bab, level, n) {
+  sheetAda_('LOG_BANTUAN').appendRow([new Date(), String(nis), Number(bab) || 0, Number(level) || 0, Number(n) || 0]);
+}
+
+function saveRefleksi(token, bab, level, target, refleksi, yakin) {
+  const me = auth_(token);
+  sh_('LOG_REFLEKSI').appendRow([new Date(), me.nis, bab, level, cutS_(target, 300), cutS_(refleksi, 1500), Number(yakin) || 0]);
+  const st = stGet_(me.nis);
+  if (st) { st.ref++; stPut_(st); }
+  return true;
+}
+
+/**
+ * Kuesioner awal (tipe 'pre') memuat 12 butir kemandirian + tes awal 10 butir + profil singkat.
+ * Kuesioner akhir (tipe 'post') hanya 12 butir kemandirian yang sama. Skor dihitung di server dari jawaban mentah.
+ * p = {kem:[12 angka 1-4], tes:[{t,r}], profil:{...}}
+ */
+function simpanKuesioner(token, tipe, p) {
+  const me = auth_(token);
+  tipe = tipe === 'post' ? 'post' : 'pre';
+  p = p || {};
+  const kem = (Array.isArray(p.kem) ? p.kem : []).map(Number);
+  if (kem.length !== KEM_N || kem.some(x => !(x >= 1 && x <= 4))) throw new Error('Jawaban kuesioner belum lengkap.');
+  const M = kemSkor_(kem);
+  let K = null, tes = [];
+  if (tipe === 'pre') {
+    tes = (Array.isArray(p.tes) ? p.tes : []).map(x => ({t: String(x && x.t), r: Number(x && x.r)}));
+    const cnt = {m: 0, s: 0, k: 0};
+    tes.forEach(x => { if (cnt[x.t] === undefined || [1, 0, -1].indexOf(x.r) < 0) throw new Error('Jawaban tes awal tidak valid.'); cnt[x.t]++; });
+    if (cnt.m !== TES_JML.m || cnt.s !== TES_JML.s || cnt.k !== TES_JML.k) throw new Error('Tes awal belum lengkap.');
+    K = tesSkor_(tes);
+  }
+  const pf = p.profil || {}, profil = {};
+  ['pengalaman', 'aksara', 'gaya'].forEach(k => { if (pf[k]) profil[k] = cutS_(pf[k], 60); });
+  const st = state_(me), now = new Date(), s = sh_('KEMANDIRIAN'), js1 = JSON.stringify({v: 2, kem: kem, profil: profil});
+  s.appendRow([now, me.nis, tipe, M, js1]);
+  st.kem.push([now.getTime(), tipe, M, js1]);
+  if (tipe === 'pre') {
+    const js2 = JSON.stringify({v: 2, tes: tes});
+    s.appendRow([now, me.nis, 'tes', K, js2]);
+    st.kem.push([now.getTime(), 'tes', K, js2]);
+  }
+  const d = payload_(me, st, true), berubah = d.jenjang && d.jenjang !== st.jn;
+  st.jn = d.jenjang;
+  stPut_(st);
+  if (berubah) tulisJenjang_(me, d.jenjang);
+  return {skorKem: M, skorTes: K, jenjang: d.jenjang, indeks: d.indeks, data: d};
+}
+
+function tandaiFeedback(token) {
+  const me = auth_(token), s = ss_().getSheetByName('FEEDBACK');
+  if (!s || s.getLastRow() < 2) return true;
+  const v = s.getRange(2, 1, s.getLastRow() - 1, HEAD.FEEDBACK.length).getValues();
+  v.forEach((r, i) => { if (String(r[1]) === me.nis && !ok_(r[6])) s.getRange(i + 2, 7).setValue(true); });
+  CacheService.getScriptCache().remove(fbKey_(me.nis));
+  return true;
+}
+
+/* ---------- Guru: ringkasan siswa ---------- */
+/** Ringkasan semua siswa (dipakai dasbor dan arsip). Setiap sheet dibaca satu kali. */
+function ringkasSiswa_() {
+  const idset = {}, ids = idAktif_(); ids.forEach(i => { idset[i] = 1; });
+  const t = tb_('SISWA');
+  const by = (rows, k) => { const o = {}; rows.forEach(r => { const n = String(r[k]); (o[n] = o[n] || []).push(r); }); return o; };
+  const progS = sh_('PROGRESS'), kemS = sh_('KEMANDIRIAN');
+  const prog = progS.getLastRow() > 1 ? progS.getRange(2, 1, progS.getLastRow() - 1, 7).getValues() : [];
+  const kem = kemS.getLastRow() > 1 ? kemS.getRange(2, 1, kemS.getLastRow() - 1, 5).getValues() : [];
+  const colCnt = n => { const s = ss_().getSheetByName(n), o = {}; if (s && s.getLastRow() > 1) s.getRange(2, 2, s.getLastRow() - 1, 1).getValues().forEach(r => { const k = String(r[0]); o[k] = (o[k] || 0) + 1; }); return o; };
+  const ban = colCnt('LOG_BANTUAN'), ref = colCnt('LOG_REFLEKSI');
+  const ms = ss_().getSheetByName('MATERI'), mat = ms && ms.getLastRow() > 1 ? ms.getRange(2, 1, ms.getLastRow() - 1, 5).getValues() : [];
+  const progBy = by(prog.filter(r => idset[Number(r[1])]), 0), kemBy = by(kem, 1), matBy = by(mat.filter(r => idset[Number(r[1])]), 0);
+  const matTot = matAda_().length;
+  const iN = t.i('nis'), iNm = t.i('nama'), iK = t.h.indexOf('kelas'), iJ = t.h.indexOf('jurusan');
+  return t.v.slice(1).filter(r => String(r[iN]).trim()).map(r => {
+    const nis = String(r[iN]).trim(), p = progBy[nis] || [], k = kemBy[nis] || [];
+    const jj = hitungJenjang_(p, k), avg = p.length ? Math.round(p.reduce((a, x) => a + Number(x[3]), 0) / p.length) : 0;
+    const kelas = iK > -1 ? String(r[iK]) : '';
+    return {nis: nis, nama: String(r[iNm]), kelas: kelas, jurusan: jurusanDari_(kelas, iJ > -1 ? r[iJ] : ''),
+      jenjang: jj.jenjang || '', indeks: jj.indeks === null ? '-' : jj.indeks,
+      lulus: Math.min(p.filter(x => ok_(x[5])).length, ids.length * 3), totalLevel: ids.length * 3, avg: avg,
+      last: p.length ? fmt_(Math.max.apply(null, p.map(x => new Date(x[6]).getTime()))) : '-',
+      pre: terakhir_(k, 'pre') === null ? '-' : terakhir_(k, 'pre'), post: terakhir_(k, 'post') === null ? '-' : terakhir_(k, 'post'),
+      tes: jj.tes === null ? '-' : jj.tes,
+      ulang: p.reduce((a, x) => a + Math.max(0, Number(x[4]) - 1), 0), bantuan: ban[nis] || 0, refleksi: ref[nis] || 0,
+      materi: (matBy[nis] || []).filter(x => ok_(x[4])).length, materiTotal: matTot};
+  });
+}
+
+function adminList(token) {
+  auth_(token, true);
+  const c = cfg_();
+  return {siswa: ringkasSiswa_(), semester: c.semester, mulai: c.mulai, cfg: cfgPublik_(), totalLevel: idAktif_().length * 3, babBaru: babBaruAktif_().map(b => ({id: b.id, judul: b.judul}))};
+}
+
+function adminDetail(token, nis) {
+  auth_(token, true);
+  const idset = {}; idAktif_().forEach(i => { idset[i] = 1; });
+  const kem = rowsOf_('KEMANDIRIAN', nis), c = cfg_();
+  const tesRow = kem.filter(r => r[2] === 'tes').slice(-1)[0], tj = tesRow ? jsonSafe_(tesRow[4], {}) : {};
+  const tesRinci = {m: [0, 0, 0], s: [0, 0, 0], k: [0, 0, 0]}; // benar, salah, belum tahu
+  (tj.tes || []).forEach(x => { if (tesRinci[x.t]) tesRinci[x.t][x.r === 1 ? 0 : x.r === 0 ? 1 : 2]++; });
+  const preRow = kem.filter(r => r[2] === 'pre').slice(-1)[0], pj = preRow ? jsonSafe_(preRow[4], {}) : {};
+  return {
+    progress: rowsOf_('PROGRESS', nis).filter(r => idset[Number(r[1])]).map(r => ({bab: Number(r[1]), level: Number(r[2]), skor: Number(r[3]), lulus: ok_(r[5])})),
+    refleksi: rowsOf_('LOG_REFLEKSI', nis).reverse().slice(0, 40).map(r => ({waktu: fmt_(r[0]), ref: new Date(r[0]).getTime(), bab: Number(r[2]), level: Number(r[3]), target: r[4], refleksi: r[5], yakin: r[6]})),
+    feedback: feedbackSiswa_(nis, c.semester),
+    tes: tesRow ? {skor: Number(tesRow[3]), rinci: tesRinci} : null,
+    profil: pj.profil || null
+  };
+}
+
+/** Daftar refleksi terbaru semua siswa beserta status feedback (menu Feedback). */
+function adminFeedbackFeed(token) {
+  auth_(token, true);
+  const t = tb_('SISWA'), iN = t.i('nis'), iNm = t.i('nama'), iK = t.h.indexOf('kelas'), iJ = t.h.indexOf('jurusan'), info = {};
+  t.v.slice(1).forEach(r => { const kelas = iK > -1 ? String(r[iK]) : ''; info[String(r[iN]).trim()] = {nama: String(r[iNm]), kelas: kelas, jurusan: jurusanDari_(kelas, iJ > -1 ? r[iJ] : '')}; });
+  const fs = ss_().getSheetByName('FEEDBACK'), sudah = {};
+  if (fs && fs.getLastRow() > 1) fs.getRange(2, 1, fs.getLastRow() - 1, HEAD.FEEDBACK.length).getValues().forEach(r => { if (r[8] !== '') sudah[String(r[1]) + '|' + r[8]] = String(r[5]); });
+  return tailRows_('LOG_REFLEKSI', 300).reverse().slice(0, 150).filter(r => info[String(r[1])]).map(r => {
+    const ref = new Date(r[0]).getTime(), i = info[String(r[1])];
+    return {nis: String(r[1]), nama: i.nama, kelas: i.kelas, jurusan: i.jurusan, waktu: fmt_(r[0]), ref: ref, bab: Number(r[2]), level: Number(r[3]),
+      target: String(r[4]), refleksi: String(r[5]), yakin: Number(r[6]) || 0, feedback: sudah[String(r[1]) + '|' + ref] || ''};
+  });
+}
+
+function kirimFeedback(token, nis, pesan, bab, level, ref) {
+  const me = auth_(token, true);
+  pesan = cutS_(pesan, 800);
+  if (!pesan) throw new Error('Tulis pesan feedback terlebih dahulu.');
+  if (!barisNis_('SISWA', siswaCol_('nis'), nis)) throw new Error('NIS tidak ditemukan.');
+  sheetAda_('FEEDBACK').appendRow([new Date(), String(nis), me.nama, Number(bab) || '', Number(level) || '', pesan, false, cfg_().semester, ref ? Number(ref) : '']);
+  CacheService.getScriptCache().remove(fbKey_(nis));
+  return true;
+}
+
+/* ---------- Guru: kelola siswa ---------- */
+/** list = [{nama, nis, password, kelas, jurusan}]; password kosong = NIS. Jenjang ditentukan otomatis setelah kuesioner awal. */
+function addSiswa(token, list) {
+  auth_(token, true);
+  ensureSiswaCols_();
+  const t = tb_('SISWA'), ada = {};
+  t.v.slice(1).forEach(r => { ada[String(r[t.i('nis')]).trim()] = 1; });
+  const rows = [];
+  let lewat = 0;
+  (Array.isArray(list) ? list : []).forEach(o => {
+    const nis = String(o.nis || '').trim();
+    if (!nis || ada[nis]) { lewat++; return; }
+    const isi = {nama: cutS_(o.nama, 80), nis: nis, password: String(o.password || nis), kelas: cutS_(o.kelas, 30), jenjang: '', terdaftar: new Date(), jurusan: cutS_(o.jurusan, 40).toUpperCase(), pwganti: false};
+    rows.push(t.h.map(h => isi[h] === undefined ? '' : isi[h]));
+    ada[nis] = 1;
+  });
+  if (rows.length) t.s.getRange(t.s.getLastRow() + 1, 1, rows.length, t.h.length).setValues(rows);
+  return {ditambah: rows.length, dilewati: lewat};
+}
+function resetPassword(token, nis) {
+  auth_(token, true);
+  const f = find_('siswa', nis);
+  if (!f) throw new Error('NIS tidak ditemukan.');
+  f.t.s.getRange(f.row, f.t.i('password') + 1).setValue(String(nis));
+  const j = f.t.h.indexOf('pwganti');
+  if (j > -1) f.t.s.getRange(f.row, j + 1).setValue(false);
+  return true;
+}
+/** Mewajibkan SEMUA siswa mengganti password pada login berikutnya (berguna untuk pengujian atau awal tahun ajaran). */
+function wajibkanGantiSemua(token) {
+  auth_(token, true);
+  return wajibkanGantiSemuaSiswa();
+}
+/** Bisa juga dijalankan langsung dari editor Apps Script. */
+function wajibkanGantiSemuaSiswa() {
+  ensureSiswaCols_();
+  const s = sh_('SISWA'), kol = siswaCol_('pwganti'), n = s.getLastRow() - 1;
+  if (kol && n > 0) s.getRange(2, kol, n, 1).setValues(Array.apply(null, Array(n)).map(() => [false]));
+  return Math.max(0, n);
+}
+function hapusSiswa(token, nis) {
+  auth_(token, true);
+  const f = find_('siswa', nis);
+  if (!f) throw new Error('NIS tidak ditemukan.');
+  f.t.s.deleteRow(f.row);
+  return true;
+}
+function setJurusan(token, nis, jurusan) {
+  auth_(token, true);
+  ensureSiswaCols_();
+  const f = find_('siswa', nis);
+  if (!f) throw new Error('NIS tidak ditemukan.');
+  f.t.s.getRange(f.row, siswaCol_('jurusan')).setValue(cutS_(jurusan, 40).toUpperCase());
+  return true;
+}
+
+/* ---------- Guru: tambah materi dari dokumen dan rancang latihan ---------- */
+function idDariUrl_(u) {
+  u = String(u || '').trim();
+  const m = u.match(/\/d\/([a-zA-Z0-9_-]{15,})/) || u.match(/[?&]id=([a-zA-Z0-9_-]{15,})/);
+  if (m) return m[1];
+  return /^[a-zA-Z0-9_-]{15,}$/.test(u) ? u : '';
+}
+/**
+ * Menarik isi dokumen Google Docs / Slides / teks biasa. Baris atau baris tabel berpola
+ * "Jepang | Romaji | Arti | Topik(opsional)" dibaca sebagai kosakata; sisanya menjadi catatan materi.
+ * Hasilnya dikembalikan sebagai teks yang bisa disunting guru sebelum disimpan.
+ */
+function tarikDokumen(token, url) {
+  auth_(token, true);
+  const id = idDariUrl_(url);
+  if (!id) throw new Error('Tautan atau ID dokumen tidak valid.');
+  let file;
+  try { file = DriveApp.getFileById(id); } catch (e) { throw new Error('Dokumen tidak dapat dibuka. Pastikan dokumen milik atau dibagikan ke akun pemilik web app.'); }
+  const mt = file.getMimeType(), baris = [], tabel = [];
+  if (mt === MimeType.GOOGLE_DOCS) {
+    const body = DocumentApp.openById(id).getBody();
+    for (let i = 0; i < body.getNumChildren(); i++) {
+      const el = body.getChild(i), tp = el.getType();
+      if (tp === DocumentApp.ElementType.PARAGRAPH) baris.push(el.asParagraph().getText());
+      else if (tp === DocumentApp.ElementType.LIST_ITEM) baris.push(el.asListItem().getText());
+      else if (tp === DocumentApp.ElementType.TABLE) {
+        const tbl = el.asTable();
+        for (let r = 0; r < tbl.getNumRows(); r++) { const row = tbl.getRow(r), c = []; for (let k = 0; k < row.getNumCells(); k++) c.push(row.getCell(k).getText()); tabel.push(c); }
+      }
+    }
+  } else if (mt === MimeType.GOOGLE_SLIDES) {
+    SlidesApp.openById(id).getSlides().forEach(sl => sl.getPageElements().forEach(pe => {
+      const ty = pe.getPageElementType();
+      if (ty === SlidesApp.PageElementType.SHAPE) pe.asShape().getText().asString().split(/\r?\n|\u000b/).forEach(x => baris.push(x));
+      else if (ty === SlidesApp.PageElementType.TABLE) {
+        const tbl = pe.asTable();
+        for (let r = 0; r < tbl.getNumRows(); r++) { const c = []; for (let k = 0; k < tbl.getNumColumns(); k++) c.push(tbl.getCell(r, k).getText().asString()); tabel.push(c); }
+      }
+    }));
+  } else if (mt === MimeType.PLAIN_TEXT) {
+    file.getBlob().getDataAsString('UTF-8').split(/\r?\n/).forEach(x => baris.push(x));
+  } else {
+    throw new Error('Format ini belum bisa dibaca langsung. Untuk Word atau PDF: unggah ke Google Drive, klik kanan > Buka dengan > Google Dokumen, lalu tempel tautan dokumen hasilnya.');
+  }
+  const kos = [], cat = [];
+  const kepala = /^(romaji|arti|kosakata|jepang|nihongo|bahasa|makna)/i;
+  tabel.forEach(c => {
+    const x = c.map(y => String(y).replace(/\s+/g, ' ').trim());
+    if (x.filter(Boolean).length < 2 || (kepala.test(x[0]) && kepala.test(x[1] || x[2] || ''))) return;
+    kos.push(x.length >= 3 ? x.slice(0, 4) : [x[0], '', x[1]]);
+  });
+  baris.forEach(b => {
+    const t = String(b).replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    const p = String(b).split(/\s*[|\t]\s*/).map(y => y.trim());
+    if (p.length >= 2 && p[0] && p[1]) kos.push(p.length >= 3 ? p.slice(0, 4) : [p[0], '', p[1]]);
+    else cat.push(t.slice(0, 300));
+  });
+  return {judul: file.getName(), kosakata: kos.slice(0, 300).map(x => x.join(' | ').replace(/( \| )+$/, '')).join('\n'), jmlKosakata: Math.min(kos.length, 300),
+    catatan: cat.slice(0, 60).join('\n'), jmlCatatan: Math.min(cat.length, 60)};
+}
+
+function guruMateriList(token) {
+  auth_(token, true);
+  return babBaruSemua_().filter(b => b.status !== 'dihapus').map(b => ({id: b.id, judul: b.judul, sub: b.sub, status: b.status,
+    jmlKosakata: (b.data.v || []).length, jmlSoal: (b.data.p || []).length, diubah: fmt_(b.diubah)}));
+}
+function guruMateriGet(token, id) {
+  auth_(token, true);
+  const b = babBaruSemua_().filter(x => x.id === Number(id))[0];
+  if (!b) throw new Error('Materi tidak ditemukan.');
+  return {id: b.id, judul: b.judul, sub: b.sub, status: b.status, data: b.data};
+}
+/** o = {id?, judul, sub, status:'aktif'|'draf', data:{tj, v:[[jp,romaji,arti,topik]], p:[[soal,benar,salah1,salah2,salah3?]], pd:[tingkat], cat:[], n2, n3, kkm:[a,b,c]}} */
+function guruMateriSimpan(token, o) {
+  auth_(token, true);
+  o = o || {};
+  const judul = cutS_(o.judul, 80), d = o.data || {};
+  if (!judul) throw new Error('Judul bab wajib diisi.');
+  const v = (Array.isArray(d.v) ? d.v : []).map(w => [cutS_(w[0], 60), cutS_(w[1], 80), cutS_(w[2], 120), cutS_(w[3], 40)]).filter(w => w[0] && w[2]).slice(0, 300);
+  if (v.length < 4) throw new Error('Isi minimal 4 kosakata (Jepang | Romaji | Arti) agar latihan bisa dibuat.');
+  const p = [], pd = [];
+  (Array.isArray(d.p) ? d.p : []).slice(0, 120).forEach((x, i) => {
+    const a = (Array.isArray(x) ? x : []).map(y => cutS_(y, 160)).filter(Boolean);
+    if (a.length >= 3) { p.push(a.slice(0, 5)); pd.push(['mudah', 'sedang', 'sulit'].indexOf((d.pd || [])[i]) > -1 ? d.pd[i] : ''); }
+  });
+  const clamp = (x, a, b, def) => { x = Math.round(Number(x)); return isNaN(x) ? def : Math.max(a, Math.min(b, x)); };
+  const kk = Array.isArray(d.kkm) ? d.kkm : [];
+  const data = {tj: cutS_(d.tj, 300), v: v, p: p, pd: pd, cat: (Array.isArray(d.cat) ? d.cat : []).map(x => cutS_(x, 300)).filter(Boolean).slice(0, 60),
+    n2: clamp(d.n2, 4, 20, 8), n3: clamp(d.n3, 4, 20, 10), kkm: [clamp(kk[0], 30, 100, 60), clamp(kk[1], 30, 100, 70), clamp(kk[2], 30, 100, 75)]};
+  const js = JSON.stringify(data);
+  if (js.length > 45000) throw new Error('Materi terlalu panjang untuk satu bab. Pecah menjadi dua bab.');
+  const status = o.status === 'aktif' ? 'aktif' : 'draf', now = new Date(), s = sheetAda_('MATERI_GURU');
+  const lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    let id = Number(o.id);
+    const last = s.getLastRow(), ids = last > 1 ? s.getRange(2, 1, last - 1, 1).getValues().map(r => Number(r[0])) : [];
+    if (id && ids.indexOf(id) > -1) {
+      s.getRange(ids.indexOf(id) + 2, 2, 1, 6).setValues([[judul, cutS_(o.sub, 120), status, s.getRange(ids.indexOf(id) + 2, 5).getValue(), now, js]]);
+    } else {
+      id = Math.max(100, Math.max.apply(null, ids.concat([0]))) + 1;
+      s.appendRow([id, judul, cutS_(o.sub, 120), status, now, now, js]);
+    }
+    CacheService.getScriptCache().remove('babx');
+    return {id: id, kosakata: v.length, soal: p.length};
+  } finally { lock.releaseLock(); }
+}
+function guruMateriStatus(token, id, status) {
+  auth_(token, true);
+  if (['aktif', 'draf', 'dihapus'].indexOf(status) < 0) throw new Error('Status tidak valid.');
+  const s = sheetAda_('MATERI_GURU'), last = s.getLastRow(), ids = last > 1 ? s.getRange(2, 1, last - 1, 1).getValues().map(r => Number(r[0])) : [], i = ids.indexOf(Number(id));
+  if (i < 0) throw new Error('Materi tidak ditemukan.');
+  s.getRange(i + 2, 4).setValue(status);
+  s.getRange(i + 2, 6).setValue(new Date());
+  CacheService.getScriptCache().remove('babx');
+  return true;
+}
+
+/* ---------- Guru: arsip semester ---------- */
+/**
+ * Membuat arsip (foto kondisi) seluruh siswa pada semester berjalan.
+ * opts = {mulaiBaru: boolean, labelBaru: 'mis. 2026/2027 Genap'}.
+ * Bila mulaiBaru, baris PROGRESS, KEMANDIRIAN, MATERI, LOG_BELAJAR, LOG_REFLEKSI, LOG_BANTUAN dipindahkan
+ * (bukan dihapus) ke sheet ARSIP_* sehingga data penelitian tetap utuh dan semester baru mulai bersih.
+ */
+function arsipkanSemester(token, opts) {
+  auth_(token, true);
+  opts = opts || {};
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const c = cfg_(), now = new Date(), ring = ringkasSiswa_(), sA = sheetAda_('ARSIP');
+    const progS = sh_('PROGRESS'), prog = progS.getLastRow() > 1 ? progS.getRange(2, 1, progS.getLastRow() - 1, 7).getValues() : [], pb = {};
+    prog.forEach(r => { const n = String(r[0]); (pb[n] = pb[n] || []).push([Number(r[1]), Number(r[2]), Number(r[3]), ok_(r[5])]); });
+    const rows = ring.map(s => [c.semester, now, s.nis, s.nama, s.kelas, s.jurusan, s.jenjang, s.indeks, s.lulus, s.totalLevel, s.avg, s.pre, s.post, s.tes, s.ulang, s.bantuan, s.materi, JSON.stringify(pb[s.nis] || [])]);
+    if (rows.length) sA.getRange(sA.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
+    let pindah = 0, baru = c.semester;
+    if (opts.mulaiBaru) {
+      ['PROGRESS', 'KEMANDIRIAN', 'MATERI', 'LOG_BELAJAR', 'LOG_REFLEKSI', 'LOG_BANTUAN'].forEach(n => { pindah += pindahKeArsip_(n, c.semester); });
+      baru = cutS_(opts.labelBaru, 40) || semesterBerikut_(c.semester);
+      setCfg_('semester', baru);
+      setCfg_('mulai', now.toISOString());
+      const kol = siswaCol_('jenjang'), sS = sh_('SISWA');
+      if (kol && sS.getLastRow() > 1) sS.getRange(2, kol, sS.getLastRow() - 1, 1).clearContent();
+    }
+    return {arsip: rows.length, dipindah: pindah, semester: baru};
+  } finally { lock.releaseLock(); }
+}
+function pindahKeArsip_(nama, label) {
+  const s = ss_().getSheetByName(nama);
+  if (!s || s.getLastRow() < 2) return 0;
+  const n = s.getLastRow() - 1, w = HEAD[nama].length, v = s.getRange(2, 1, n, w).getValues();
+  const t = sheetAda_('ARSIP_' + nama);
+  t.getRange(t.getLastRow() + 1, 1, n, w + 1).setValues(v.map(r => [label].concat(r)));
+  s.getRange(2, 1, n, w).clearContent();
+  return n;
+}
+function arsipDaftar(token) {
+  auth_(token, true);
+  const s = ss_().getSheetByName('ARSIP');
+  if (!s || s.getLastRow() < 2) return [];
+  const g = {};
+  s.getRange(2, 1, s.getLastRow() - 1, 2).getValues().forEach(r => {
+    const ms = new Date(r[1]).getTime(), id = r[0] + '|' + ms;
+    g[id] = g[id] || {id: id, semester: String(r[0]), tgl: fmt_(r[1]), ms: ms, jumlah: 0};
+    g[id].jumlah++;
+  });
+  return Object.keys(g).map(k => g[k]).sort((a, b) => b.ms - a.ms);
+}
+function arsipData(token, id) {
+  auth_(token, true);
+  const s = ss_().getSheetByName('ARSIP');
+  if (!s || s.getLastRow() < 2) return [];
+  return s.getRange(2, 1, s.getLastRow() - 1, HEAD.ARSIP.length).getValues()
+    .filter(r => r[0] + '|' + new Date(r[1]).getTime() === id)
+    .map(r => ({nis: String(r[2]), nama: String(r[3]), kelas: String(r[4]), jurusan: String(r[5]), jenjang: String(r[6]), indeks: r[7], lulus: r[8], totalLevel: r[9], avg: r[10],
+      pre: r[11], post: r[12], tes: r[13], ulang: r[14], bantuan: r[15], materi: r[16], detail: jsonSafe_(r[17], [])}));
+}
